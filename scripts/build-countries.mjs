@@ -1,4 +1,4 @@
-// Erzeugt src/shared/countries.json aus Natural-Earth-Daten (world-atlas, 1:50 Mio.).
+// Erzeugt src/shared/countries.json aus Natural-Earth-Daten (world-atlas, 1:10 Mio. – die genaueste Stufe).
 // Für jedes Land: deutscher Name, Suchbegriffe, Mittelpunkt, Fläche und eine fertige SVG-Silhouette.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -7,7 +7,7 @@ import { geoArea, geoAzimuthalEqualArea, geoCentroid, geoGraticule, geoPath } fr
 import countries from 'i18n-iso-countries'
 
 const require = createRequire(import.meta.url)
-const topo = JSON.parse(readFileSync(require.resolve('world-atlas/countries-50m.json'), 'utf8'))
+const topo = JSON.parse(readFileSync(require.resolve('world-atlas/countries-10m.json'), 'utf8'))
 countries.registerLocale(require('i18n-iso-countries/langs/de.json'))
 countries.registerLocale(require('i18n-iso-countries/langs/en.json'))
 
@@ -38,7 +38,17 @@ const NAMES = {
 }
 
 // Gebiete ohne ISO-Code, die zu einem Land gehören
-const EXTRA = { Kosovo: 'XK', 'N. Cyprus': 'CY', Somaliland: 'SO' }
+const EXTRA = {
+  Kosovo: 'XK',
+  Somaliland: 'SO',
+  Baikonur: 'KZ',
+  'USNB Guantanamo Bay': 'CU',
+  // Die ganze Insel Zypern als eine Form (sonst hätte sie Löcher)
+  'N. Cyprus': 'CY',
+  'Cyprus U.N. Buffer Zone': 'CY',
+  Akrotiri: 'CY',
+  Dhekelia: 'CY',
+}
 
 const R = 6371
 const SIZE = 400
@@ -64,47 +74,85 @@ function sample(ring, n) {
   return pts
 }
 
-// Nur die zusammenhängende Hauptlandmasse zeigen (z. B. Frankreich ohne Französisch-Guayana, USA ohne Hawaii).
-function mainCluster(geom) {
+// Ringe in falscher Drehrichtung würden als „ganze Erde ohne diese Insel“ gelesen (z. B. Malediven) → umdrehen
+function fixWinding(geom) {
   const polys = geom.type === 'Polygon' ? [geom.coordinates] : geom.coordinates
-  const withArea = polys
-    .map((coords) => ({ coords, area: geoArea({ type: 'Polygon', coordinates: coords }) }))
-    .sort((a, b) => b.area - a.area)
-  const kept = [withArea[0]]
-  const keptPts = [...sample(withArea[0].coords[0], 300)]
+  return {
+    type: 'MultiPolygon',
+    coordinates: polys.map((coords) =>
+      geoArea({ type: 'Polygon', coordinates: coords }) > 2 * Math.PI ? coords.map((r) => [...r].reverse()) : coords,
+    ),
+  }
+}
+
+// Nur die zusammenhängende Hauptlandmasse zeigen (z. B. Frankreich ohne Französisch-Guayana, USA ohne Hawaii):
+// Ausgehend vom größten Teil kommt jede Insel dazu, die weniger als 800 km von einem bereits gewählten Teil entfernt ist.
+function mainCluster(geom) {
+  const polys = geom.coordinates.map((coords) => {
+    const poly = { type: 'Polygon', coordinates: coords }
+    const center = geoCentroid(poly)
+    const pts = sample(coords[0], 60)
+    const radius = Math.max(0, ...pts.map((p) => haversine(center, p)))
+    return { coords, area: geoArea(poly), center, pts, radius }
+  })
+  polys.sort((a, b) => b.area - a.area)
+  const kept = [polys[0]]
+  let rest = polys.slice(1)
   let changed = true
-  const rest = withArea.slice(1)
   while (changed) {
     changed = false
-    for (let i = rest.length - 1; i >= 0; i--) {
-      const cand = sample(rest[i].coords[0], 12)
-      let near = false
-      for (const p of cand) {
-        for (const q of keptPts) if (haversine(p, q) < 800) { near = true; break }
-        if (near) break
+    rest = rest.filter((cand) => {
+      for (const k of kept) {
+        // Grobe Abschätzung über Mittelpunkte und Radien, nur bei Bedarf Punkt für Punkt prüfen
+        if (haversine(cand.center, k.center) - cand.radius - k.radius > 800) continue
+        if (cand.pts.some((p) => k.pts.some((q) => haversine(p, q) < 800))) {
+          kept.push(cand)
+          changed = true
+          return false
+        }
       }
-      if (near) {
-        kept.push(rest[i])
-        keptPts.push(...sample(rest[i].coords[0], 40))
-        rest.splice(i, 1)
-        changed = true
-      }
-    }
+      return true
+    })
   }
   return { type: 'MultiPolygon', coordinates: kept.map((k) => k.coords) }
+}
+
+// SVG-Pfad mit 1 Nachkommastelle; Punkte, die näher als MIN_STEP am vorherigen liegen, fallen weg.
+// So bleiben alle sichtbaren Details erhalten, ohne dass die Datei unnötig groß wird.
+const MIN_STEP = 0.35
+function svgPath(projection, geo) {
+  let out = ''
+  let ring = []
+  const flush = () => {
+    if (ring.length >= 2) out += 'M' + ring.map((p) => p.join(',')).join('L') + 'Z'
+    ring = []
+  }
+  const ctx = {
+    moveTo(x, y) {
+      flush()
+      ring.push([+x.toFixed(1), +y.toFixed(1)])
+    },
+    lineTo(x, y) {
+      const [lx, ly] = ring[ring.length - 1]
+      if (Math.hypot(x - lx, y - ly) >= MIN_STEP) ring.push([+x.toFixed(1), +y.toFixed(1)])
+    },
+    closePath: flush,
+  }
+  geoPath(projection, ctx)(geo)
+  flush()
+  return out
 }
 
 const NICE = [1, 2, 5, 10, 15, 20, 30]
 const out = []
 for (const [code, geoms] of byCode) {
-  const merged = merge(topo, geoms)
+  const merged = fixWinding(merge(topo, geoms))
   const full = { type: 'Feature', properties: {}, geometry: merged }
   const main = { type: 'Feature', properties: {}, geometry: mainCluster(merged) }
   const [lon, lat] = geoCentroid(main)
 
   const projection = geoAzimuthalEqualArea().rotate([-lon, -lat]).clipAngle(90)
     .fitExtent([[PAD, PAD], [SIZE - PAD, SIZE - PAD]], main)
-  const path = geoPath(projection).digits(1)
 
   // Gradnetz passend zur Größe des Landes
   let maxDeg = 0
@@ -130,7 +178,7 @@ for (const [code, geoms] of byCode) {
     lat: +lat.toFixed(3),
     areaKm2,
     tier: EASY.includes(code) ? 1 : areaKm2 >= 25000 ? 2 : 3,
-    path: path(main),
+    path: svgPath(projection, main),
     graticule,
   })
 }
